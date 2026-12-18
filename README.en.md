@@ -45,7 +45,7 @@ are sent to in parallel.
 | Field | Required | Meaning |
 |---|---|---|
 | `token` | yes | bot token |
-| `chat_ids` | yes | comma-separated chat ids |
+| `chat_ids` | yes | comma-separated chat ids, up to 10 |
 | `photo` | yes | image file, up to 10 MB |
 | `caption` | no | caption, plain text |
 
@@ -53,14 +53,14 @@ are sent to in parallel.
 curl -sS "$GATEWAY/photo" -F token="$BOT_TOKEN" -F chat_ids="$CHAT_ID" -F caption="report" -F photo=@report.png
 ```
 
-Response: `{"ok":true,"results":[{"chatId":"...","status":200,"response":"..."}]}` — one entry per chat. The bytes are
+Response: `{"ok":true,"results":[{"chatId":"...","ok":true,"status":200}]}` — one entry per chat. The bytes are
 sent unchanged as `screenshot.gif`.
 
 ### `POST /` — text with your own bot
 
 ```bash
 curl -sS "$GATEWAY/" -H 'Content-Type: application/json' \
-  -d '{"token":"'"$BOT_TOKEN"'","chat_ids":"111,222","text":"*bold* text"}'
+  -d '{"token":"'"$BOT_TOKEN"'","chat_ids":"111,222","text":"*bold* text","parse_mode":"Markdown"}'
 ```
 
 `chat_ids` is a comma-separated string or an array, up to 10 chats. Text comes from `text`, then `msg`, up to 4096
@@ -93,10 +93,10 @@ logs): subject (RFC 2047), the `text/plain` part, basic base64 and quoted-printa
 | Case | HTTP | Body |
 |---|---:|---|
 | every chat got it | 200 | `{"ok":true,"results":[{"chatId":"…","ok":true,"status":200}]}` |
-| Telegram refused at least one chat | 502 | same; a refusal has `error_code` or `error`: `timeout`, `network` |
+| Telegram refused at least one chat | 502 | same; a refusal has `error_code` or `error`: `timeout`, `network`, `not_configured` |
 | no boundary | 400 | `No boundary in Content-Type` |
 | missing photo field | 400 | `Missing token, chat_ids or photo` |
-| bad JSON, only `token` or only `chat_ids` | 400 | `{"ok":false,"error":"…"}` |
+| bad JSON, token not like `123:abc`, no `chat_ids`, a bad id or more than 10 chats | 400 | `{"ok":false,"error":"…"}` |
 | Worker bot branch without the secret | 403 | `{"ok":false,"error":"forbidden"}` |
 | other path | 404 | `{"ok":false,"error":"not_found"}` |
 | not `POST` | 405 | `Use POST / for messages or POST /photo for images` |
@@ -158,7 +158,8 @@ Screenshot: export a range or chart to an image and send it to `/photo`.
 
    <img src="docs/images/dashboard-3-edit-code.webp" width="720" alt="Edit code and Deploy">
 
-3. *Settings → Variables and Secrets* → `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, type **Secret**.
+3. *Settings → Variables and Secrets* → `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `NOTIFY_SECRET`, type **Secret**
+   (needed only for the Worker bot branches).
 
    <img src="docs/images/dashboard-4-secrets.webp" width="560" alt="Variables and Secrets">
 
@@ -175,6 +176,7 @@ npm ci
 npx wrangler login
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put TELEGRAM_CHAT_ID
+npx wrangler secret put NOTIFY_SECRET
 npx wrangler deploy
 ```
 

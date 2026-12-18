@@ -229,3 +229,84 @@ test('e-mail: quoted-printable UTF-8 subject and body, plain text', async t => {
   assert.equal(sent.text, '❌ ERROR: Тест error\n\nПривет');
   assert.equal(sent.parse_mode, undefined);
 });
+
+// ---- Second review round ----
+
+test('JSON over the limit without Content-Length is 413', async t => {
+  const calls = mockTelegram(t);
+  const bigText = 'x'.repeat(70 * 1024);
+  const stream = new Response(JSON.stringify({ token: BOT_TOKEN, chat_ids: ['1'], text: bigText })).body;
+  const request = new Request('https://worker.example/', { method: 'POST', body: stream, duplex: 'half' });
+  assert.equal((await worker.fetch(request, {})).status, 413);
+  assert.equal(calls.length, 0);
+});
+
+test('too many or invalid chat ids and a malformed token are 400', async t => {
+  const calls = mockTelegram(t);
+  const elevenChats = Array.from({ length: 11 }, (_, i) => String(i + 1));
+  assert.equal((await worker.fetch(postJson({ token: BOT_TOKEN, chat_ids: elevenChats, text: 'x' }), {})).status, 400);
+  assert.equal((await worker.fetch(postJson({ token: BOT_TOKEN, chat_ids: ['1', 'abc'], text: 'x' }), {})).status, 400);
+  assert.equal((await worker.fetch(postJson({ token: '1:a/../x?y', chat_ids: ['1'], text: 'x' }), {})).status, 400);
+  assert.equal(calls.length, 0);
+});
+
+test('"--boundary--" followed by other bytes inside the image is not a closing delimiter', async t => {
+  const calls = mockTelegram(t);
+  const boundary = 'XYZ';
+  const encoder = new TextEncoder();
+  const image = encoder.encode(`GIF89a\r\n--${boundary}--other`);
+  const head = encoder.encode(
+    `--${boundary}\r\nContent-Disposition: form-data; name="token"\r\n\r\n${BOT_TOKEN}\r\n` +
+      `--${boundary}\r\nContent-Disposition: form-data; name="chat_ids"\r\n\r\n1\r\n` +
+      `--${boundary}\r\nContent-Disposition: form-data; name="photo"; filename="a.gif"\r\n\r\n`
+  );
+  const tail = encoder.encode(`\r\n--${boundary}---`);
+  const request = new Request('https://worker.example/photo', {
+    method: 'POST',
+    headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+    body: new Uint8Array([...head, ...image, ...tail]),
+  });
+  assert.equal((await worker.fetch(request, {})).status, 200);
+  assert.deepEqual(new Uint8Array(await calls[0].init.body.get('photo').arrayBuffer()), image);
+});
+
+test('a timeout while reading the Telegram answer is reported as timeout', async t => {
+  mockTelegram(t, () => new Response(new ReadableStream({
+    start(controller) {
+      controller.error(new DOMException('aborted', 'AbortError'));
+    },
+  })));
+  const response = await worker.fetch(postJson({ token: BOT_TOKEN, chat_ids: ['1'], text: 'x' }), {});
+  assert.equal(response.status, 502);
+  assert.equal((await response.json()).results[0].error, 'timeout');
+});
+
+test('long text is cut by code points, emoji stay whole', async t => {
+  const calls = mockTelegram(t);
+  const text = 'a'.repeat(4095) + '😀😀';
+  await worker.fetch(postJson({ token: BOT_TOKEN, chat_ids: ['1'], text }), {});
+  const sent = JSON.parse(calls[0].init.body).text;
+  assert.equal(Array.from(sent).length, 4096);
+  assert.ok(sent.endsWith('😀'));
+});
+
+function emailMessage(raw) {
+  return { headers: new Headers({ subject: 'error on gw' }), raw: new Response(raw).body };
+}
+
+test('e-mail without Content-Type: the body is plain text', async t => {
+  const calls = mockTelegram(t);
+  await worker.email(emailMessage('Subject: error on gw\r\nFrom: gw@example.com\r\n\r\ninterface down\r\n'), workerEnv);
+  assert.equal(JSON.parse(calls[0].init.body).text, '❌ ERROR: error on gw\n\ninterface down');
+});
+
+test('e-mail multipart: Content-Transfer-Encoding before Content-Type', async t => {
+  const calls = mockTelegram(t);
+  const raw =
+    'Subject: error on gw\r\nContent-Type: multipart/alternative; boundary="b1"\r\n\r\n' +
+    '--b1\r\nContent-Transfer-Encoding: base64\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n' +
+    btoa(String.fromCharCode(...new TextEncoder().encode('Привет'))) + '\r\n' +
+    '--b1\r\nContent-Type: text/html\r\n\r\n<p>html</p>\r\n--b1--\r\n';
+  await worker.email(emailMessage(raw), workerEnv);
+  assert.equal(JSON.parse(calls[0].init.body).text, '❌ ERROR: error on gw\n\nПривет');
+});
