@@ -1,150 +1,228 @@
-# CF Telegram Gate
+<div align="center">
 
-> Cloudflare Worker — универсальный шлюз уведомлений в Telegram.  
-> Cloudflare Worker — universal notification gateway to Telegram.
+# 📨 telegram-notifications
+
+**A notification gateway to Telegram on Cloudflare Workers**
+
+Excel screenshots, plain messages, Uptime Kuma webhooks and incoming e-mail — one small Worker, no servers.
+
+[![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/workers/)
+[![Telegram Bot API](https://img.shields.io/badge/Telegram-Bot%20API-26A5E4?logo=telegram&logoColor=white)](https://core.telegram.org/bots/api)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+**English** · [Русский](README.ru.md)
+
+</div>
 
 ---
 
-## 🇷🇺 Русский
+> [!WARNING]
+> The HTTP endpoints have no authentication. Anyone who knows the Worker URL can send messages to your
+> `TELEGRAM_CHAT_ID`. Keep the URL private.
 
-### Что умеет
+## What it does
 
-| Источник | Метод | Описание |
+| Source | Request | Result |
 |---|---|---|
-| VBA (Excel) | `POST /photo` | Скриншот листа → Telegram |
-| VBA (Excel) | `POST /` | Текстовое сообщение → Telegram |
-| Uptime Kuma | `POST /` | Webhook уведомления UP/DOWN |
-| Email | SMTP → Worker | Письма любых сервисов → Telegram |
+| 🖼 Excel / any client | `POST /photo` — `multipart/form-data` | picture → one or more chats, caller's bot |
+| 💬 Excel / any client | `POST /` — JSON with `token` + `chat_ids` | text → one or more chats, caller's bot |
+| 📈 Uptime Kuma | `POST /` — Kuma webhook JSON | ✅ / ❌ / ⚠️ status → Worker's chat |
+| 🔔 Any client | `POST /` — `{"type":"warning","text":"..."}` | message with a level emoji → Worker's chat |
+| ✉️ E-mail | Cloudflare Email Routing → Worker | subject and body → Worker's chat |
 
-### Переменные окружения
+The Worker calls Telegram from Cloudflare's network, so it also works where `api.telegram.org` is blocked but
+Cloudflare is reachable.
 
-| Переменная | Описание |
-|---|---|
-| `TELEGRAM_BOT_TOKEN` | Токен Telegram бота (для email и Uptime Kuma) |
-| `TELEGRAM_CHAT_ID` | ID чата для уведомлений |
-
-> VBA использует собственный токен передаваемый в теле запроса.
-
-### Развёртывание
-
-**1. Клонируйте репозиторий**
-```bash
-git clone https://github.com/ваш-username/cf-telegram-gate
-cd cf-telegram-gate
+```
+Excel  /photo ─ multipart ─┐
+Excel  /      ─ JSON ──────┤
+Uptime Kuma   ─ JSON ──────┼──►  Cloudflare Worker  ──►  Telegram Bot API
+Any client    ─ JSON ──────┤
+E-mail        ─ Routing ───┘
 ```
 
-**2. Установите Wrangler**
+## Quick start
+
+You need Node.js 22+, npm and a Cloudflare account. Set your own `account_id` in [`wrangler.toml`](wrangler.toml)
+first, or delete the line and Wrangler will ask.
+
 ```bash
-npm install -g wrangler
-wrangler login
+git clone https://github.com/a-demidenko/telegram-notifications.git
+cd telegram-notifications
+npm ci
+npx wrangler login
+
+# Only for the Uptime Kuma, generic and e-mail branches
+npx wrangler secret put TELEGRAM_BOT_TOKEN
+npx wrangler secret put TELEGRAM_CHAT_ID
+
+npx wrangler deploy     # prints https://telegram-notifications.<your-subdomain>.workers.dev
 ```
 
-**3. Создайте переменные окружения в Cloudflare**
+## API
 
-Dashboard → Workers → ваш воркер → Settings → Variables:
-- `TELEGRAM_BOT_TOKEN`
-- `TELEGRAM_CHAT_ID`
+Examples below use:
 
-**4. Задеплойте**
 ```bash
-wrangler deploy
+GATEWAY="https://telegram-notifications.<your-subdomain>.workers.dev"
+BOT_TOKEN="<your-bot-token>"
+CHAT_ID="<your-chat-id>"
 ```
 
-### Настройка Uptime Kuma
+Every `POST` except `/photo` is read as JSON. The branch is chosen in this order: `token` + `chat_ids` →
+Uptime Kuma (`monitor` or `heartbeat`) → generic.
 
-- Тип уведомления: **Webhook**
-- Post URL: `https://ваш-воркер.workers.dev`
-- HTTP метод: `POST`
-- Тело запроса: **Пресет - application/json**
+### 🖼 `POST /photo` — send a picture
 
-### Настройка VBA (Excel)
+| Field | Required | Meaning |
+|---|---|---|
+| `token` | yes | bot token |
+| `chat_ids` | yes | one chat id or several, comma-separated |
+| `photo` | yes | image file, up to 10 MB (Telegram `sendPhoto` limit) |
+| `caption` | no | plain text under the picture |
+
+```bash
+curl -sS "$GATEWAY/photo" -F token="$BOT_TOKEN" -F chat_ids="$CHAT_ID" \
+  -F caption="Daily report" -F photo=@report.png
+```
+
+Reply: `{"ok":true,"results":[{"chatId":"...","status":200,"response":"..."}]}` — one entry per chat, with
+Telegram's own answer. The bytes are forwarded unchanged as `screenshot.gif`; Telegram detects the real format.
+
+### 💬 `POST /` — text with your own bot
+
+```bash
+curl -sS "$GATEWAY/" -H 'Content-Type: application/json' \
+  -d '{"token":"'"$BOT_TOKEN"'","chat_ids":"111,222","text":"*Sales* are up 12%"}'
+```
+
+`chat_ids` is a comma-separated string or a JSON array. Text comes from `text`, then `msg`.
+
+### 📈 Uptime Kuma
+
+*Notification → Webhook* → *Post URL*: your Worker URL → *Request body*: **Preset — application/json**.
+
+```
+❌ My website
+
+Connection timeout
+
+URL: https://example.com
+Время: 2026-12-18 10:00:00
+Ping: 1200ms
+```
+
+Status `1` / `"up"` → ✅, `0` / `"down"` → ❌, anything else → ⚠️. Fixed labels are in Russian (`Время` — time).
+
+### 🔔 `POST /` — generic notification
+
+```bash
+curl -sS "$GATEWAY/" -H 'Content-Type: application/json' \
+  -d '{"type":"warning","text":"Disk is 90% full"}'
+```
+
+`type` (any case, default `info`): `critical` 🔴 · `error` ❌ · `warning` ⚠️ · `info` ℹ️ · `debug` 🔍.
+
+### ✉️ E-mail
+
+Enable Email Routing for your domain, then add a routing rule with the action **Send to a Worker** → this Worker.
+Built for short plain-text alerts such as MikroTik logs: the Worker decodes the subject, takes the `text/plain` part
+(basic base64 and quoted-printable), finds the level in the subject or body and posts it. Complex MIME letters may
+come out imperfect.
+
+<details>
+<summary><b>Responses and errors</b></summary>
+
+| Case | HTTP | Body |
+|---|---:|---|
+| photo sent | 200 | `{"ok":true,"results":[...]}` |
+| text with your bot / generic | 200 | `OK` |
+| Uptime Kuma | 200 | `{"success":true}` |
+| no multipart boundary | 400 | `No boundary in Content-Type` |
+| missing photo field | 400 | `Missing token, chat_ids or photo` |
+| not a `POST` | 405 | `Use POST / for messages or POST /photo for images` |
+| bad JSON or other error | 500 | `Error: ...` |
+
+**200 does not mean delivered.** For photos check `results[].status`. Text, Kuma and generic requests do not check
+Telegram's answer.
+
+</details>
+
+## Excel (VBA, Windows)
 
 ```vb
-Const GatewayUrl = "https://ваш-воркер.workers.dev"
+Const GatewayUrl = "https://telegram-notifications.<your-subdomain>.workers.dev"
+
+Private Function JsonEscape(ByVal s As String) As String
+    Dim i As Long
+    s = Replace(s, "\", "\\")
+    s = Replace(s, """", "\""")
+    For i = 0 To 31
+        s = Replace(s, Chr$(i), "\u" & Right$("0000" & Hex$(i), 4))
+    Next i
+    JsonEscape = s
+End Function
+
+Sub SendTelegram(botToken As String, chatIds As String, messageText As String)
+    Dim http As Object
+    Set http = CreateObject("MSXML2.ServerXMLHTTP.6.0")
+    http.Open "POST", GatewayUrl & "/", False
+    http.setRequestHeader "Content-Type", "application/json"
+    http.send "{""token"":""" & JsonEscape(botToken) & _
+              """,""chat_ids"":""" & JsonEscape(chatIds) & _
+              """,""text"":""" & JsonEscape(messageText) & """}"
+End Sub
 ```
 
-### Настройка Email
+For screenshots, export a range or chart to an image and send it to `/photo` as `multipart/form-data`.
 
-В Cloudflare: **Email Routing** → добавьте правило пересылки на ваш воркер.
+## Secrets
 
----
-
-## 🇬🇧 English
-
-### Features
-
-| Source | Method | Description |
-|---|---|---|
-| VBA (Excel) | `POST /photo` | Sheet screenshot → Telegram |
-| VBA (Excel) | `POST /` | Text message → Telegram |
-| Uptime Kuma | `POST /` | Webhook UP/DOWN alerts |
-| Email | SMTP → Worker | Any email → Telegram |
-
-### Environment Variables
-
-| Variable | Description |
+| Secret | Used by |
 |---|---|
-| `TELEGRAM_BOT_TOKEN` | Telegram bot token (for email & Uptime Kuma) |
-| `TELEGRAM_CHAT_ID` | Target chat ID |
+| `TELEGRAM_BOT_TOKEN` | Uptime Kuma, generic, e-mail |
+| `TELEGRAM_CHAT_ID` | the same |
 
-> VBA uses its own token passed in the request body.
+Set them with `npx wrangler secret put <NAME>`. For `npx wrangler dev`, put them in a local `.dev.vars` file
+(ignored by Git):
 
-### Deploy
-
-**1. Clone the repository**
-```bash
-git clone https://github.com/your-username/cf-telegram-gate
-cd cf-telegram-gate
+```dotenv
+TELEGRAM_BOT_TOKEN=<your-bot-token>
+TELEGRAM_CHAT_ID=<your-chat-id>
 ```
 
-**2. Install Wrangler**
-```bash
-npm install -g wrangler
-wrangler login
-```
+`/photo` and text with `token` + `chat_ids` need no secrets: the caller brings its own bot.
 
-**3. Set environment variables in Cloudflare**
+## Deploy — three ways
 
-Dashboard → Workers → your worker → Settings → Variables:
-- `TELEGRAM_BOT_TOKEN`
-- `TELEGRAM_CHAT_ID`
+| | How | Good for |
+|---|---|---|
+| **1. Wrangler** | `npx wrangler deploy` from your machine | first deploy, quick fixes |
+| **2. GitHub Actions** | `git push` to `main` | everyday changes — this repo's default |
+| **3. Dashboard** | paste `worker.js` in the browser | no tools at hand |
 
-**4. Deploy**
-```bash
-wrangler deploy
-```
+**1. Wrangler.** See *Quick start*. `wrangler deploy` keeps the secrets already set on the Worker.
 
-### Uptime Kuma Setup
+**2. GitHub Actions.** [`deploy.yml`](.github/workflows/deploy.yml) runs `wrangler deploy` on every push to `main`
+that changes `worker.js`, `wrangler.toml`, `package.json` or `package-lock.json`. Docs-only commits do not redeploy.
+One-time setup: Cloudflare → *My Profile → API Tokens → Create Token* → template **Edit Cloudflare Workers** →
+GitHub → *Settings → Secrets and variables → Actions* → secret `CLOUDFLARE_API_TOKEN`. Manual run:
+*Actions → Deploy to Cloudflare Workers → Run workflow*.
 
-- Notification type: **Webhook**
-- Post URL: `https://your-worker.workers.dev`
-- HTTP method: `POST`
-- Body: **Preset - application/json**
+**3. Dashboard.** *Workers & Pages* → the Worker → *Edit code* → paste `worker.js` → *Deploy*. The next deploy from
+Git overwrites it, so copy the change back into the repository.
 
-### VBA (Excel) Setup
+Cloudflare can also pull the repository itself (*Settings → Builds → Connect*). Use it instead of GitHub Actions,
+not together with it — otherwise every push deploys twice.
 
-```vb
-Const GatewayUrl = "https://your-worker.workers.dev"
-```
+## Things to know
 
-### Email Setup
-
-In Cloudflare: **Email Routing** → add forwarding rule to your worker.
-
----
-
-## Architecture
-
-```
-Email ──────────────────────────────┐
-                                    ▼
-VBA /photo ─── multipart ──► Cloudflare Worker ──► Telegram Bot API
-                                    ▲
-VBA /     ─── JSON ─────────────────┤
-                                    │
-Uptime Kuma ── JSON ────────────────┘
-```
+- 🔑 **Bot tokens travel in the request.** TLS ends at Cloudflare, so the Worker sees them. It does not log or store
+  them; observability is off in `wrangler.toml`.
+- 📝 **Markdown.** Text messages use Telegram's legacy Markdown: an unpaired `*` or `_` makes Telegram reject the
+  message. Photo captions go as plain text.
+- 📊 **Quota.** Workers Free gives 100,000 requests per day per account, reset at 00:00 UTC.
 
 ## License
 
-MIT
+[MIT](LICENSE)
