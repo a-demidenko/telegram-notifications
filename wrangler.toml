@@ -1,0 +1,19 @@
+name = "telegram-notifications"
+main = "worker.js"
+# Matches the live Worker; bump in a separate, tested change.
+compatibility_date = "2000-01-01"
+account_id = "daf5cb28dfef9d3b8b583e5f7a8982c3"
+
+workers_dev = true
+preview_urls = true
+
+[observability]
+enabled = false
+
+# Secrets are NOT stored here. Set them once:
+#   npx wrangler secret put TELEGRAM_BOT_TOKEN
+#   npx wrangler secret put TELEGRAM_CHAT_ID
+# They are used by the Uptime Kuma, generic and e-mail branches (sendTelegram).
+#
+# The e-mail handler works only with a Cloudflare Email Routing rule
+# that sends letters to this Worker (configured in the dashboard).
