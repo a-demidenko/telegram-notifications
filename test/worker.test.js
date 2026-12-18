@@ -91,3 +91,141 @@ test('GET is rejected with 405', async t => {
   assert.equal(response.status, 405);
   assert.equal(calls.length, 0);
 });
+
+// ---- Behaviour added on the improve/hardening branch ----
+
+const workerEnv = { TELEGRAM_BOT_TOKEN: '999:workerTokenSecret', TELEGRAM_CHAT_ID: '-100500', NOTIFY_SECRET: 's3cret' };
+
+function postJson(body, headers = {}) {
+  return new Request('https://worker.example/', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json; charset=utf-8', ...headers },
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+  });
+}
+
+test('text goes as plain text unless parse_mode is requested', async t => {
+  const calls = mockTelegram(t);
+  await worker.fetch(postJson({ token: BOT_TOKEN, chat_ids: ['1'], text: 'a_b' }), {});
+  assert.equal(JSON.parse(calls[0].init.body).parse_mode, undefined);
+  await worker.fetch(postJson({ token: BOT_TOKEN, chat_ids: ['1'], text: '*a*', parse_mode: 'Markdown' }), {});
+  assert.equal(JSON.parse(calls[1].init.body).parse_mode, 'Markdown');
+  await worker.fetch(postJson({ token: BOT_TOKEN, chat_ids: ['1'], text: 'x', parse_mode: 'evil' }), {});
+  assert.equal(JSON.parse(calls[2].init.body).parse_mode, undefined);
+});
+
+test('raw TAB from the Excel macro is accepted', async t => {
+  const calls = mockTelegram(t);
+  const raw = `{"token":"${BOT_TOKEN}","chat_ids":["1"],"text":"col1\tcol2\\nnext"}`;
+  const response = await worker.fetch(postJson(raw), {});
+  assert.equal(response.status, 200);
+  assert.equal(JSON.parse(calls[0].init.body).text, 'col1\tcol2\nnext');
+});
+
+test('broken JSON is 400 and no internals leak', async t => {
+  mockTelegram(t);
+  const response = await worker.fetch(postJson(`{"token":"${BOT_TOKEN}", oops`), {});
+  assert.equal(response.status, 400);
+  assert.ok(!(await response.text()).includes(BOT_TOKEN));
+});
+
+test('Telegram refusal is reported as 502; other chats still get the message', async t => {
+  const calls = mockTelegram(t, call => {
+    const chatId = JSON.parse(call.init.body).chat_id;
+    if (chatId === '2') return Response.json({ ok: false, error_code: 400, description: 'Bad Request' }, { status: 400 });
+    if (chatId === '3') throw new TypeError('network down');
+    return Response.json({ ok: true, result: {} });
+  });
+  const response = await worker.fetch(postJson({ token: BOT_TOKEN, chat_ids: ['1', '2', '3'], text: 'x' }), {});
+  assert.equal(response.status, 502);
+  assert.equal(calls.length, 3);
+  const answer = await response.json();
+  assert.deepEqual(answer.results.map(result => [result.chatId, result.ok]), [['1', true], ['2', false], ['3', false]]);
+  assert.equal(answer.results[1].error_code, 400);
+  assert.equal(answer.results[2].error, 'network');
+  assert.ok(!JSON.stringify(answer).includes(BOT_TOKEN));
+});
+
+test('half of the caller credentials is 400, not a message from the Worker bot', async t => {
+  const calls = mockTelegram(t);
+  const response = await worker.fetch(postJson({ token: BOT_TOKEN, text: 'x' }), workerEnv);
+  assert.equal(response.status, 400);
+  assert.equal(calls.length, 0);
+});
+
+test('Worker bot branches need NOTIFY_SECRET', async t => {
+  const calls = mockTelegram(t);
+  assert.equal((await worker.fetch(postJson({ type: 'warning', text: 'x' }), workerEnv)).status, 403);
+  assert.equal((await worker.fetch(postJson({ type: 'warning', text: 'x' }, { 'X-Notify-Secret': 's3cret' }), {})).status, 403);
+  assert.equal(calls.length, 0);
+
+  const response = await worker.fetch(postJson({ type: 'warning', text: 'disk 90%' }, { 'X-Notify-Secret': 's3cret' }), workerEnv);
+  assert.equal(response.status, 200);
+  const sent = JSON.parse(calls[0].init.body);
+  assert.equal(sent.chat_id, '-100500');
+  assert.equal(sent.text, '⚠️ WARNING\n\ndisk 90%');
+});
+
+test('Uptime Kuma webhook with the secret', async t => {
+  const calls = mockTelegram(t);
+  const kuma = { monitor: { name: 'site_1', url: 'https://example.com' }, heartbeat: { status: 0, time: '2026-12-18 10:00', ping: 120 }, msg: 'timeout' };
+  const response = await worker.fetch(postJson(kuma, { 'X-Notify-Secret': 's3cret' }), workerEnv);
+  assert.equal(response.status, 200);
+  assert.equal(JSON.parse(calls[0].init.body).text, '❌ site_1\n\ntimeout\n\nURL: https://example.com\nВремя: 2026-12-18 10:00\nPing: 120ms');
+});
+
+test('unknown path is 404', async t => {
+  const calls = mockTelegram(t);
+  assert.equal((await worker.fetch(postJson({ token: BOT_TOKEN, chat_ids: ['1'], text: 'x' }).clone(), {})).status, 200);
+  const response = await worker.fetch(new Request('https://worker.example/other', { method: 'POST', body: '{}' }), {});
+  assert.equal(response.status, 404);
+  assert.equal(calls.length, 1);
+});
+
+test('boundary text inside the image bytes does not split the file', async t => {
+  const calls = mockTelegram(t);
+  const boundary = 'BOUNDARY123';
+  const encoder = new TextEncoder();
+  const image = encoder.encode(`GIF89a--${boundary}-inside`);
+  const head = encoder.encode(
+    `--${boundary}\r\nContent-Disposition: form-data; name="token"\r\n\r\n${BOT_TOKEN}\r\n` +
+      `--${boundary}\r\nContent-Disposition: form-data; name="chat_ids"\r\n\r\n1\r\n` +
+      `--${boundary}\r\nContent-Disposition: form-data; name="photo"; filename="a.gif"\r\n\r\n`
+  );
+  const tail = encoder.encode(`\r\n--${boundary}--\r\n`);
+  const body = new Uint8Array([...head, ...image, ...tail]);
+  const request = new Request('https://worker.example/photo', {
+    method: 'POST',
+    headers: { 'Content-Type': `multipart/form-data; boundary="${boundary}"; charset=utf-8` },
+    body,
+  });
+  assert.equal((await worker.fetch(request, {})).status, 200);
+  assert.deepEqual(new Uint8Array(await calls[0].init.body.get('photo').arrayBuffer()), image);
+});
+
+test('oversized upload is 413 before any Telegram call', async t => {
+  const calls = mockTelegram(t);
+  const request = new Request('https://worker.example/photo', {
+    method: 'POST',
+    headers: { 'Content-Type': 'multipart/form-data; boundary=X', 'Content-Length': String(20 * 1024 * 1024) },
+    body: 'x',
+  });
+  assert.equal((await worker.fetch(request, {})).status, 413);
+  assert.equal(calls.length, 0);
+});
+
+test('e-mail: quoted-printable UTF-8 subject and body, plain text', async t => {
+  const calls = mockTelegram(t);
+  const raw =
+    'Subject: =?UTF-8?Q?=D0=A2=D0=B5=D1=81=D1=82_error?=\r\n' +
+    'Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n' +
+    '=D0=9F=D1=80=D0=B8=D0=B2=D0=B5=D1=82\r\n';
+  const message = {
+    headers: new Headers({ subject: '=?UTF-8?Q?=D0=A2=D0=B5=D1=81=D1=82_error?=' }),
+    raw: new Response(raw).body,
+  };
+  await worker.email(message, workerEnv);
+  const sent = JSON.parse(calls[0].init.body);
+  assert.equal(sent.text, '❌ ERROR: Тест error\n\nПривет');
+  assert.equal(sent.parse_mode, undefined);
+});
