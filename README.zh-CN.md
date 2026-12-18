@@ -44,7 +44,7 @@ Worker 机器人：`monitor` 或 `heartbeat` 为 Uptime Kuma，其他为通用�
 | 字段 | 必填 | 含义 |
 |---|---|---|
 | `token` | 是 | 机器人令牌 |
-| `chat_ids` | 是 | 逗号分隔的聊天 id |
+| `chat_ids` | 是 | 逗号分隔的聊天 id，最多 10 个 |
 | `photo` | 是 | 图片文件，最大 10 MB |
 | `caption` | 否 | 说明文字，纯文本 |
 
@@ -52,14 +52,14 @@ Worker 机器人：`monitor` 或 `heartbeat` 为 Uptime Kuma，其他为通用�
 curl -sS "$GATEWAY/photo" -F token="$BOT_TOKEN" -F chat_ids="$CHAT_ID" -F caption="report" -F photo=@report.png
 ```
 
-响应：`{"ok":true,"results":[{"chatId":"...","status":200,"response":"..."}]}` —— 每个聊天一条。字节原样以
+响应：`{"ok":true,"results":[{"chatId":"...","ok":true,"status":200}]}` —— 每个聊天一条。字节原样以
 `screenshot.gif` 名称发送。
 
 ### `POST /` —— 用自己的机器人发文本
 
 ```bash
 curl -sS "$GATEWAY/" -H 'Content-Type: application/json' \
-  -d '{"token":"'"$BOT_TOKEN"'","chat_ids":"111,222","text":"*bold* text"}'
+  -d '{"token":"'"$BOT_TOKEN"'","chat_ids":"111,222","text":"*bold* text","parse_mode":"Markdown"}'
 ```
 
 `chat_ids` 为逗号分隔字符串或数组，最多 10 个聊天。文本取自 `text`，其次 `msg`，最多 4096 个字符。默认纯文本；
@@ -92,10 +92,10 @@ Email Routing → 动作为 **Send to a Worker** 的规则 → 本 Worker。适�
 | 情况 | HTTP | 响应体 |
 |---|---:|---|
 | 所有聊天均已收到 | 200 | `{"ok":true,"results":[{"chatId":"…","ok":true,"status":200}]}` |
-| Telegram 拒绝了至少一个聊天 | 502 | 同上；失败项带 `error_code` 或 `error`：`timeout`、`network` |
+| Telegram 拒绝了至少一个聊天 | 502 | 同上；失败项带 `error_code` 或 `error`：`timeout`、`network`、`not_configured` |
 | 缺少 boundary | 400 | `No boundary in Content-Type` |
 | 缺少图片字段 | 400 | `Missing token, chat_ids or photo` |
-| JSON 错误，或只有 `token` / 只有 `chat_ids` | 400 | `{"ok":false,"error":"…"}` |
+| JSON 错误、令牌不符合 `123:abc` 格式、缺少 `chat_ids`、id 无效或超过 10 个聊天 | 400 | `{"ok":false,"error":"…"}` |
 | Worker 机器人分支未带 secret | 403 | `{"ok":false,"error":"forbidden"}` |
 | 其他路径 | 404 | `{"ok":false,"error":"not_found"}` |
 | 非 `POST` | 405 | `Use POST / for messages or POST /photo for images` |
@@ -157,7 +157,8 @@ End Sub
 
    <img src="docs/images/dashboard-3-edit-code.webp" width="720" alt="Edit code 和 Deploy">
 
-3. *Settings → Variables and Secrets* → `TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID`，类型 **Secret**。
+3. *Settings → Variables and Secrets* → `TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID`、`NOTIFY_SECRET`，类型 **Secret**
+   （仅 Worker 机器人分支需要）。
 
    <img src="docs/images/dashboard-4-secrets.webp" width="560" alt="Variables and Secrets">
 
@@ -174,6 +175,7 @@ npm ci
 npx wrangler login
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put TELEGRAM_CHAT_ID
+npx wrangler secret put NOTIFY_SECRET
 npx wrangler deploy
 ```
 

@@ -12,6 +12,9 @@ const MAX_JSON_BYTES = 64 * 1024;
 const MAX_TEXT_LENGTH = 4096;
 const MAX_CAPTION_LENGTH = 1024;
 const MAX_CHATS = 10;
+const MAX_PARTS = 20;
+const MAX_PART_HEADER_BYTES = 4096;
+const BOT_TOKEN_PATTERN = /^\d+:[A-Za-z0-9_-]+$/;
 const TEXT_TIMEOUT_MS = 15000;
 const PHOTO_TIMEOUT_MS = 30000;
 const PARSE_MODES = ['Markdown', 'MarkdownV2', 'HTML'];
@@ -48,11 +51,8 @@ export default {
 async function handlePhoto(request) {
   const boundary = getBoundary(request.headers.get('content-type') || '');
   if (!boundary) return new Response('No boundary in Content-Type', { status: 400 });
-  if (Number(request.headers.get('content-length') || 0) > MAX_MULTIPART_BYTES) {
-    return jsonResponse({ ok: false, error: 'too_large' }, 413);
-  }
-  const body = new Uint8Array(await request.arrayBuffer());
-  if (body.length > MAX_MULTIPART_BYTES) return jsonResponse({ ok: false, error: 'too_large' }, 413);
+  const body = await readBodyLimited(request, MAX_MULTIPART_BYTES);
+  if (!body) return jsonResponse({ ok: false, error: 'too_large' }, 413);
 
   const fields = {};
   let photoBytes = null;
@@ -60,14 +60,16 @@ async function handlePhoto(request) {
     if (part.name === 'photo') photoBytes = part.data;
     else fields[part.name] = new TextDecoder().decode(part.data);
   }
-  const chatIds = normalizeChatIds(fields.chat_ids);
-  if (!fields.token || !chatIds.length || !photoBytes?.length) {
+  if (!fields.token || !fields.chat_ids || !photoBytes?.length) {
     return new Response('Missing token, chat_ids or photo', { status: 400 });
   }
+  const chatIds = normalizeChatIds(fields.chat_ids);
+  if (!chatIds) return jsonResponse({ ok: false, error: 'invalid_chat_ids' }, 400);
+  if (!BOT_TOKEN_PATTERN.test(fields.token)) return jsonResponse({ ok: false, error: 'invalid_token' }, 400);
   if (photoBytes.length > MAX_PHOTO_BYTES) return jsonResponse({ ok: false, error: 'too_large' }, 413);
 
   const photoBlob = new Blob([photoBytes], { type: 'image/gif' });
-  const caption = (fields.caption || '').slice(0, MAX_CAPTION_LENGTH);
+  const caption = truncate(fields.caption || '', MAX_CAPTION_LENGTH);
   const results = await Promise.all(chatIds.map(chatId => {
     const form = new FormData();
     form.append('chat_id', chatId);
@@ -79,18 +81,18 @@ async function handlePhoto(request) {
 }
 
 async function handleJson(request, env) {
-  if (Number(request.headers.get('content-length') || 0) > MAX_JSON_BYTES) {
-    return jsonResponse({ ok: false, error: 'too_large' }, 413);
-  }
-  const body = parseLenientJson(await request.text());
+  const rawBody = await readBodyLimited(request, MAX_JSON_BYTES);
+  if (!rawBody) return jsonResponse({ ok: false, error: 'too_large' }, 413);
+  const body = parseLenientJson(new TextDecoder().decode(rawBody));
   if (!body || typeof body !== 'object') return jsonResponse({ ok: false, error: 'invalid_json' }, 400);
 
   // Caller's own bot: token + chat_ids. Both are required; half of them is an error, not a fallback.
   if (body.token !== undefined || body.chat_ids !== undefined) {
     const chatIds = normalizeChatIds(body.chat_ids);
-    if (typeof body.token !== 'string' || !body.token || !chatIds.length) {
-      return jsonResponse({ ok: false, error: 'missing_token_or_chat_ids' }, 400);
+    if (typeof body.token !== 'string' || !BOT_TOKEN_PATTERN.test(body.token)) {
+      return jsonResponse({ ok: false, error: 'invalid_token' }, 400);
     }
+    if (!chatIds) return jsonResponse({ ok: false, error: 'invalid_chat_ids' }, 400);
     const text = toText(body.text) || toText(body.msg) || 'Уведомление';
     const parseMode = PARSE_MODES.includes(body.parse_mode) ? body.parse_mode : undefined;
     const results = await Promise.all(chatIds.map(chatId =>
@@ -127,7 +129,9 @@ function formatLevelMessage(body) {
 }
 
 async function sendToWorkerChat(env, text) {
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return { ok: false, status: 0, error: 'not_configured' };
+  if (!BOT_TOKEN_PATTERN.test(env.TELEGRAM_BOT_TOKEN || '') || !env.TELEGRAM_CHAT_ID) {
+    return { ok: false, status: 0, error: 'not_configured' };
+  }
   const chatId = String(env.TELEGRAM_CHAT_ID);
   return callTelegram(env.TELEGRAM_BOT_TOKEN, 'sendMessage', messagePayload(chatId, text), TEXT_TIMEOUT_MS, chatId);
 }
@@ -135,7 +139,8 @@ async function sendToWorkerChat(env, text) {
 function messagePayload(chatId, text, parseMode) {
   return JSON.stringify({
     chat_id: chatId,
-    text: text.slice(0, MAX_TEXT_LENGTH),
+    // With parse_mode Telegram counts length after parsing, so marked-up text is sent as is.
+    text: parseMode ? text : truncate(text, MAX_TEXT_LENGTH),
     disable_web_page_preview: true,
     ...(parseMode ? { parse_mode: parseMode } : {}),
   });
@@ -152,7 +157,12 @@ async function callTelegram(botToken, method, body, timeoutMs, chatId) {
       body,
       signal: abortController.signal,
     });
-    const answer = await response.json().catch(() => null);
+    let answer = null;
+    try {
+      answer = await response.json();
+    } catch (error) {
+      if (error?.name !== 'SyntaxError') throw error; // timeout or broken connection while reading
+    }
     const ok = response.ok && answer?.ok === true;
     return { chatId, ok, status: response.status, ...(ok ? {} : { error_code: answer?.error_code ?? null }) };
   } catch (error) {
@@ -172,10 +182,44 @@ function jsonResponse(data, status) {
   return new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
 }
 
+// One id, a comma-separated string or an array. Null when empty, too many or not a chat id.
 function normalizeChatIds(value) {
   const list = Array.isArray(value) ? value : String(value ?? '').split(',');
-  const chatIds = list.map(chatId => String(chatId).trim()).filter(chatId => /^-?\d+$|^@\w+$/.test(chatId));
-  return [...new Set(chatIds)].slice(0, MAX_CHATS);
+  const chatIds = [...new Set(list.map(chatId => String(chatId).trim()))];
+  const valid = chatIds.length > 0 && chatIds.length <= MAX_CHATS && chatIds.every(chatId => /^-?\d+$|^@\w{5,}$/.test(chatId));
+  return valid ? chatIds : null;
+}
+
+// Cuts by code points, so emoji and other surrogate pairs stay whole.
+function truncate(text, maxLength) {
+  const codePoints = Array.from(text);
+  return codePoints.length > maxLength ? codePoints.slice(0, maxLength).join('') : text;
+}
+
+// Reads the body as a stream and stops once it is over the limit. Null means "too large".
+async function readBodyLimited(request, maxBytes) {
+  if (Number(request.headers.get('content-length') || 0) > maxBytes) return null;
+  if (!request.body) return new Uint8Array();
+  const reader = request.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    totalBytes += value.length;
+    if (totalBytes > maxBytes) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const body = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return body;
 }
 
 function toText(value) {
@@ -209,20 +253,34 @@ function getBoundary(contentType) {
 // the body or right after CRLF, so the boundary text inside image bytes is not a split point.
 function parseMultipart(buffer, boundary) {
   const delimiter = new TextEncoder().encode(`--${boundary}`);
+  const headerSeparator = new Uint8Array([0x0d, 0x0a, 0x0d, 0x0a]);
   const positions = [];
   for (let index = indexOfBytes(buffer, delimiter, 0); index !== -1; index = indexOfBytes(buffer, delimiter, index + 1)) {
-    const atLineStart = index === 0 || (buffer[index - 2] === 0x0d && buffer[index - 1] === 0x0a);
+    if (index !== 0 && !(buffer[index - 2] === 0x0d && buffer[index - 1] === 0x0a)) continue;
     const after = index + delimiter.length;
-    const validEnd = (buffer[after] === 0x0d && buffer[after + 1] === 0x0a) || (buffer[after] === 0x2d && buffer[after + 1] === 0x2d);
-    if (atLineStart && validEnd) positions.push(index);
+    if (buffer[after] === 0x0d && buffer[after + 1] === 0x0a) {
+      positions.push(index);
+      if (positions.length > MAX_PARTS) return [];
+      continue;
+    }
+    // Closing delimiter: "--" (standard) or "---" (Excel macros), then CRLF or the end of the body.
+    if (buffer[after] === 0x2d && buffer[after + 1] === 0x2d) {
+      let closingEnd = after + 2;
+      if (buffer[closingEnd] === 0x2d) closingEnd += 1;
+      if (closingEnd >= buffer.length || (buffer[closingEnd] === 0x0d && buffer[closingEnd + 1] === 0x0a)) {
+        positions.push(index);
+        break;
+      }
+    }
   }
 
   const parts = [];
   for (let i = 0; i < positions.length - 1; i++) {
     const partStart = positions[i] + delimiter.length + 2; // skip CRLF after the delimiter
     const partEnd = positions[i + 1] - 2; // drop CRLF before the next delimiter
-    const headerEnd = indexOfBytes(buffer, new Uint8Array([0x0d, 0x0a, 0x0d, 0x0a]), partStart);
-    if (headerEnd === -1 || headerEnd > partEnd) continue;
+    const searchEnd = Math.min(partEnd, partStart + MAX_PART_HEADER_BYTES);
+    const headerEnd = indexOfBytes(buffer.subarray(0, searchEnd), headerSeparator, partStart);
+    if (headerEnd === -1) continue;
     const headers = new TextDecoder().decode(buffer.subarray(partStart, headerEnd));
     const nameMatch = headers.match(/\bname="([^"]*)"/i);
     if (nameMatch) parts.push({ name: nameMatch[1], data: buffer.subarray(headerEnd + 4, partEnd) });
@@ -245,25 +303,45 @@ function indexOfBytes(buffer, pattern, fromIndex) {
   return -1;
 }
 
-// E-mail (Cloudflare Email Routing): plain-text part of a short alert letter.
+// E-mail (Cloudflare Email Routing): the plain-text body of a short alert letter.
+// Works for a single-part letter and for the first text/plain part of a multipart one.
 function extractPlainText(rawEmail) {
-  const partMatch = rawEmail.match(/Content-Type: text\/plain([\s\S]*?)\r?\n\r?\n([\s\S]*?)(?:\r?\n--|$)/i);
-  if (!partMatch) return '';
-  const partHeaders = partMatch[1];
-  let text = partMatch[2].trim();
-  const encoding = (partHeaders.match(/Content-Transfer-Encoding:\s*([\w-]+)/i)?.[1] || '7bit').toLowerCase();
-  const charset = partHeaders.match(/charset="?([\w-]+)"?/i)?.[1] || 'utf-8';
+  const [topHeaders, topBody] = splitHeaders(rawEmail);
+  let partHeaders = topHeaders;
+  let partBody = topBody;
+  const boundary = /content-type:\s*multipart\//i.test(topHeaders) ? getBoundary(headerValue(topHeaders, 'content-type')) : null;
+  if (boundary) {
+    const textPart = topBody
+      .split(`--${boundary}`)
+      .map(splitHeaders)
+      .find(([headers]) => /content-type:\s*text\/plain/i.test(headers));
+    if (!textPart) return '';
+    [partHeaders, partBody] = textPart;
+  } else if (!/content-type:\s*text\/plain/i.test(topHeaders) && /content-type:/i.test(topHeaders)) {
+    return '';
+  }
+  const encoding = (headerValue(partHeaders, 'content-transfer-encoding') || '7bit').toLowerCase();
+  const charset = headerValue(partHeaders, 'content-type').match(/charset="?([\w-]+)"?/i)?.[1] || 'utf-8';
+  let text = partBody.trim();
   try {
     if (encoding === 'base64') text = decodeBytes(base64ToBytes(text.replace(/\s/g, '')), charset);
     else if (encoding === 'quoted-printable') text = decodeBytes(quotedPrintableToBytes(text), charset);
   } catch {
     // Keep the raw text if decoding fails.
   }
-  return text
-    .replace(/\[\w{8}-\w{4}-\w{4}-\w{4}-\w{12}\]/g, '')
-    .replace(/\r\n/g, '\n')
-    .trim()
-    .slice(0, MAX_TEXT_LENGTH);
+  return truncate(text.replace(/\[\w{8}-\w{4}-\w{4}-\w{4}-\w{12}\]/g, '').replace(/\r\n/g, '\n').trim(), MAX_TEXT_LENGTH);
+}
+
+// "headers CRLF CRLF body" -> [headers, body]; headers are unfolded.
+function splitHeaders(text) {
+  const separator = text.search(/\r?\n\r?\n/);
+  if (separator === -1) return [text.replace(/\r?\n[ \t]+/g, ' '), ''];
+  const bodyStart = text.slice(separator).match(/^\r?\n\r?\n/)[0].length + separator;
+  return [text.slice(0, separator).replace(/\r?\n[ \t]+/g, ' '), text.slice(bodyStart)];
+}
+
+function headerValue(headers, name) {
+  return headers.match(new RegExp(`^${name}:\\s*(.*)$`, 'im'))?.[1]?.trim() ?? '';
 }
 
 function decodeEmailSubject(subject) {

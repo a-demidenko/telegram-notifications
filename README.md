@@ -44,7 +44,7 @@ GATEWAY="https://telegram-notifications.<your-subdomain>.workers.dev"
 | Поле | Обязательно | Значение |
 |---|---|---|
 | `token` | да | токен бота |
-| `chat_ids` | да | id чатов через запятую |
+| `chat_ids` | да | id чатов через запятую, до 10 |
 | `photo` | да | файл картинки, до 10 МБ |
 | `caption` | нет | подпись, простой текст |
 
@@ -52,14 +52,14 @@ GATEWAY="https://telegram-notifications.<your-subdomain>.workers.dev"
 curl -sS "$GATEWAY/photo" -F token="$BOT_TOKEN" -F chat_ids="$CHAT_ID" -F caption="report" -F photo=@report.png
 ```
 
-Ответ: `{"ok":true,"results":[{"chatId":"...","status":200,"response":"..."}]}` — по записи на чат. Байты уходят без
+Ответ: `{"ok":true,"results":[{"chatId":"...","ok":true,"status":200}]}` — по записи на чат. Байты уходят без
 изменений под именем `screenshot.gif`.
 
 ### `POST /` — текст своим ботом
 
 ```bash
 curl -sS "$GATEWAY/" -H 'Content-Type: application/json' \
-  -d '{"token":"'"$BOT_TOKEN"'","chat_ids":"111,222","text":"*bold* text"}'
+  -d '{"token":"'"$BOT_TOKEN"'","chat_ids":"111,222","text":"*bold* text","parse_mode":"Markdown"}'
 ```
 
 `chat_ids` — строка через запятую или массив, до 10 чатов. Текст — из `text`, затем `msg`, до 4096 символов. По
@@ -92,10 +92,10 @@ Email Routing → правило с действием **Send to a Worker** → 
 | Случай | HTTP | Тело |
 |---|---:|---|
 | все чаты получили | 200 | `{"ok":true,"results":[{"chatId":"…","ok":true,"status":200}]}` |
-| Telegram отказал хотя бы одному чату | 502 | то же, у отказа — `error_code` или `error`: `timeout`, `network` |
+| Telegram отказал хотя бы одному чату | 502 | то же, у отказа — `error_code` или `error`: `timeout`, `network`, `not_configured` |
 | нет boundary | 400 | `No boundary in Content-Type` |
 | нет поля фото | 400 | `Missing token, chat_ids or photo` |
-| неверный JSON, есть только `token` или только `chat_ids` | 400 | `{"ok":false,"error":"…"}` |
+| неверный JSON, токен не формата `123:abc`, нет `chat_ids`, неверный id или больше 10 чатов | 400 | `{"ok":false,"error":"…"}` |
 | ветка бота воркера без секрета | 403 | `{"ok":false,"error":"forbidden"}` |
 | другой путь | 404 | `{"ok":false,"error":"not_found"}` |
 | не `POST` | 405 | `Use POST / for messages or POST /photo for images` |
@@ -157,7 +157,8 @@ End Sub
 
    <img src="docs/images/dashboard-3-edit-code.webp" width="720" alt="Edit code и Deploy">
 
-3. *Settings → Variables and Secrets* → `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, тип **Secret**.
+3. *Settings → Variables and Secrets* → `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `NOTIFY_SECRET`, тип **Secret**
+   (нужны только для веток бота воркера).
 
    <img src="docs/images/dashboard-4-secrets.webp" width="560" alt="Variables and Secrets">
 
@@ -174,6 +175,7 @@ npm ci
 npx wrangler login
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put TELEGRAM_CHAT_ID
+npx wrangler secret put NOTIFY_SECRET
 npx wrangler deploy
 ```
 
