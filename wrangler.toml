@@ -5,7 +5,7 @@ compatibility_date = "2000-01-01"
 account_id = "daf5cb28dfef9d3b8b583e5f7a8982c3"
 
 workers_dev = true
-preview_urls = true
+preview_urls = false
 
 [observability]
 enabled = false
