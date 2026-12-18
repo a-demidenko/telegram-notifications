@@ -30,8 +30,7 @@
 | 🔔 Любой клиент | `POST /` — `{"type":"warning","text":"..."}` | сообщение с эмодзи уровня → чат воркера |
 | ✉️ Почта | Cloudflare Email Routing → воркер | тема и текст письма → чат воркера |
 
-Воркер обращается к Telegram из сети Cloudflare. Поэтому он работает и там, где `api.telegram.org` заблокирован,
-а Cloudflare доступен.
+Клиенту не нужен прямой доступ к `api.telegram.org`: к Telegram обращается воркер из сети Cloudflare.
 
 ```
 Excel  /photo ─ multipart ─┐

@@ -30,8 +30,7 @@ Excel screenshots, plain messages, Uptime Kuma webhooks and incoming e-mail — 
 | 🔔 Any client | `POST /` — `{"type":"warning","text":"..."}` | message with a level emoji → Worker's chat |
 | ✉️ E-mail | Cloudflare Email Routing → Worker | subject and body → Worker's chat |
 
-The Worker calls Telegram from Cloudflare's network, so it also works where `api.telegram.org` is blocked but
-Cloudflare is reachable.
+Clients do not need direct access to `api.telegram.org`: the Worker calls Telegram from Cloudflare's network.
 
 ```
 Excel  /photo ─ multipart ─┐
