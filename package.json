@@ -4,12 +4,14 @@
   "private": true,
   "description": "Cloudflare Worker — gateway for Telegram notifications (photos, Uptime Kuma webhooks, MikroTik email alerts)",
   "license": "MIT",
+  "type": "module",
   "engines": {
     "node": ">=22.0.0"
   },
   "scripts": {
     "deploy": "wrangler deploy",
-    "dev": "wrangler dev"
+    "dev": "wrangler dev",
+    "test": "node --test"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"
