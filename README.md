@@ -41,10 +41,39 @@ Any client    ─ JSON ──────┤
 E-mail        ─ Routing ───┘
 ```
 
-## Quick start
+## Deploy — three ways
 
-You need Node.js 22+, npm and a Cloudflare account. Set your own `account_id` in [`wrangler.toml`](wrangler.toml)
-first, or delete the line and Wrangler will ask.
+| | How | Good for |
+|---|---|---|
+| **1. Copy & paste** | paste the code in the Cloudflare dashboard | the fastest start, no tools at all |
+| **2. Wrangler** | one command from your machine | working from a terminal |
+| **3. GitHub Actions** | `git push` to `main` | everyday changes — this repo's default |
+
+### 1. Copy & paste in the dashboard
+
+1. Cloudflare → *Workers & Pages → Create* → *Hello World* template → name it `telegram-notifications` → *Deploy*.
+
+   <img src="docs/images/dashboard-1-create.webp" width="720" alt="Create an app: Start with Hello World">
+   <img src="docs/images/dashboard-2-hello-world.webp" width="720" alt="Deploy Hello World: Worker name and Deploy">
+
+2. *Edit code* → replace everything with [`worker.js`](worker.js) → *Deploy*.
+
+   <img src="docs/images/dashboard-3-edit-code.webp" width="720" alt="Edit code: paste worker.js and Deploy">
+
+3. For the Uptime Kuma, generic and e-mail branches: Worker → *Settings → Variables and Secrets* → add
+   `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` as **Secret**.
+
+   <img src="docs/images/dashboard-4-secrets.webp" width="560" alt="Variables and Secrets">
+
+4. Your URL is on the Worker page: `https://telegram-notifications.<your-subdomain>.workers.dev`.
+
+To update: open the Worker → *Edit code* → paste → *Deploy*. A later deploy from Git overwrites dashboard edits —
+copy the change back into the repository.
+
+### 2. Wrangler
+
+Needs Node.js 22+. Set your own `account_id` in [`wrangler.toml`](wrangler.toml) first, or delete the line and
+Wrangler will ask.
 
 ```bash
 git clone https://github.com/a-demidenko/telegram-notifications.git
@@ -58,6 +87,24 @@ npx wrangler secret put TELEGRAM_CHAT_ID
 
 npx wrangler deploy     # prints https://telegram-notifications.<your-subdomain>.workers.dev
 ```
+
+`wrangler deploy` keeps the secrets already set on the Worker. Local run: `npx wrangler dev` →
+`http://localhost:8787`.
+
+### 3. GitHub Actions
+
+[`deploy.yml`](.github/workflows/deploy.yml) runs `wrangler deploy` on every push to `main` that changes
+`worker.js`, `wrangler.toml`, `package.json` or `package-lock.json`. Docs-only commits do not redeploy.
+
+One-time setup:
+1. Cloudflare → *My Profile → API Tokens → Create Token* → template **Edit Cloudflare Workers**.
+2. GitHub → *Settings → Secrets and variables → Actions* → new secret `CLOUDFLARE_API_TOKEN`.
+
+Then just `git push`. Manual run: *Actions → Deploy to Cloudflare Workers → Run workflow*.
+
+> [!TIP]
+> Cloudflare can also pull the repository itself: Worker → *Settings → Builds → Connect*. Use it **instead of**
+> GitHub Actions, not together — otherwise every push deploys twice.
 
 ## API
 
@@ -192,28 +239,6 @@ TELEGRAM_CHAT_ID=<your-chat-id>
 ```
 
 `/photo` and text with `token` + `chat_ids` need no secrets: the caller brings its own bot.
-
-## Deploy — three ways
-
-| | How | Good for |
-|---|---|---|
-| **1. Wrangler** | `npx wrangler deploy` from your machine | first deploy, quick fixes |
-| **2. GitHub Actions** | `git push` to `main` | everyday changes — this repo's default |
-| **3. Dashboard** | paste `worker.js` in the browser | no tools at hand |
-
-**1. Wrangler.** See *Quick start*. `wrangler deploy` keeps the secrets already set on the Worker.
-
-**2. GitHub Actions.** [`deploy.yml`](.github/workflows/deploy.yml) runs `wrangler deploy` on every push to `main`
-that changes `worker.js`, `wrangler.toml`, `package.json` or `package-lock.json`. Docs-only commits do not redeploy.
-One-time setup: Cloudflare → *My Profile → API Tokens → Create Token* → template **Edit Cloudflare Workers** →
-GitHub → *Settings → Secrets and variables → Actions* → secret `CLOUDFLARE_API_TOKEN`. Manual run:
-*Actions → Deploy to Cloudflare Workers → Run workflow*.
-
-**3. Dashboard.** *Workers & Pages* → the Worker → *Edit code* → paste `worker.js` → *Deploy*. The next deploy from
-Git overwrites it, so copy the change back into the repository.
-
-Cloudflare can also pull the repository itself (*Settings → Builds → Connect*). Use it instead of GitHub Actions,
-not together with it — otherwise every push deploys twice.
 
 ## Things to know
 
