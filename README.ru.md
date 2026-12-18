@@ -41,10 +41,39 @@ Uptime Kuma   ─ JSON ──────┼──►  Cloudflare Worker  ──
 Почта         ─ Routing ───┘
 ```
 
-## Быстрый старт
+## Выкладка — три способа
 
-Нужны Node.js 22+, npm и аккаунт Cloudflare. Сначала впишите свой `account_id` в [`wrangler.toml`](wrangler.toml)
-или удалите строку — Wrangler спросит сам.
+| | Как | Когда удобно |
+|---|---|---|
+| **1. Скопировать и вставить** | вставить код в панели Cloudflare | самый быстрый старт, без инструментов |
+| **2. Wrangler** | одна команда со своей машины | работа из терминала |
+| **3. GitHub Actions** | `git push` в `main` | обычная работа — способ этого репозитория |
+
+### 1. Скопировать и вставить в панели
+
+1. Cloudflare → *Workers & Pages → Create* → шаблон *Hello World* → имя `telegram-notifications` → *Deploy*.
+
+   <img src="docs/images/dashboard-1-create.webp" width="720" alt="Создание приложения: Start with Hello World">
+   <img src="docs/images/dashboard-2-hello-world.webp" width="720" alt="Deploy Hello World: имя воркера и Deploy">
+
+2. *Edit code* → заменить всё содержимым [`worker.js`](worker.js) → *Deploy*.
+
+   <img src="docs/images/dashboard-3-edit-code.webp" width="720" alt="Edit code: вставить worker.js и Deploy">
+
+3. Для веток Uptime Kuma, общих уведомлений и почты: воркер → *Settings → Variables and Secrets* → добавить
+   `TELEGRAM_BOT_TOKEN` и `TELEGRAM_CHAT_ID` с типом **Secret**.
+
+   <img src="docs/images/dashboard-4-secrets.webp" width="560" alt="Переменные и секреты">
+
+4. Адрес — на странице воркера: `https://telegram-notifications.<your-subdomain>.workers.dev`.
+
+Обновить: открыть воркер → *Edit code* → вставить → *Deploy*. Следующая выкладка из Git правку в панели перезапишет —
+перенесите её в репозиторий.
+
+### 2. Wrangler
+
+Нужен Node.js 22+. Сначала впишите свой `account_id` в [`wrangler.toml`](wrangler.toml) или удалите строку —
+Wrangler спросит сам.
 
 ```bash
 git clone https://github.com/a-demidenko/telegram-notifications.git
@@ -58,6 +87,24 @@ npx wrangler secret put TELEGRAM_CHAT_ID
 
 npx wrangler deploy     # выведет https://telegram-notifications.<your-subdomain>.workers.dev
 ```
+
+`wrangler deploy` сохраняет секреты, уже заданные у воркера. Локальный запуск: `npx wrangler dev` →
+`http://localhost:8787`.
+
+### 3. GitHub Actions
+
+[`deploy.yml`](.github/workflows/deploy.yml) запускает `wrangler deploy` при каждом push в `main`, который меняет
+`worker.js`, `wrangler.toml`, `package.json` или `package-lock.json`. Коммиты только с документацией воркер не трогают.
+
+Один раз настроить:
+1. Cloudflare → *My Profile → API Tokens → Create Token* → шаблон **Edit Cloudflare Workers**.
+2. GitHub → *Settings → Secrets and variables → Actions* → секрет `CLOUDFLARE_API_TOKEN`.
+
+Дальше просто `git push`. Вручную: *Actions → Deploy to Cloudflare Workers → Run workflow*.
+
+> [!TIP]
+> Cloudflare умеет и сам забирать репозиторий: воркер → *Settings → Builds → Connect*. Это **замена** GitHub
+> Actions, а не дополнение — иначе каждый push выкладывается дважды.
 
 ## API
 
@@ -191,28 +238,6 @@ TELEGRAM_CHAT_ID=<your-chat-id>
 ```
 
 `/photo` и текст с `token` + `chat_ids` секретов не требуют: клиент приходит со своим ботом.
-
-## Выкладка — три способа
-
-| | Как | Когда удобно |
-|---|---|---|
-| **1. Wrangler** | `npx wrangler deploy` со своей машины | первая выкладка, быстрая правка |
-| **2. GitHub Actions** | `git push` в `main` | обычная работа — способ этого репозитория |
-| **3. Панель Cloudflare** | вставить `worker.js` в браузере | под рукой нет инструментов |
-
-**1. Wrangler.** Смотрите «Быстрый старт». `wrangler deploy` сохраняет секреты, уже заданные у воркера.
-
-**2. GitHub Actions.** [`deploy.yml`](.github/workflows/deploy.yml) запускает `wrangler deploy` при каждом push в
-`main`, который меняет `worker.js`, `wrangler.toml`, `package.json` или `package-lock.json`. Коммиты только с
-документацией воркер не трогают. Один раз: Cloudflare → *My Profile → API Tokens → Create Token* → шаблон
-**Edit Cloudflare Workers** → GitHub → *Settings → Secrets and variables → Actions* → секрет `CLOUDFLARE_API_TOKEN`.
-Вручную: *Actions → Deploy to Cloudflare Workers → Run workflow*.
-
-**3. Панель Cloudflare.** *Workers & Pages* → воркер → *Edit code* → вставить `worker.js` → *Deploy*. Следующая
-выкладка из Git правку перезапишет — перенесите её в репозиторий.
-
-Cloudflare умеет и сам забирать репозиторий (*Settings → Builds → Connect*). Это замена GitHub Actions, а не
-дополнение: вместе каждый push выкладывается дважды.
 
 ## Что важно знать
 
