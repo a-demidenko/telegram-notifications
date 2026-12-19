@@ -1,6 +1,6 @@
 <div align="center">
 
-# telegram-notifications
+<img src="docs/images/banner.webp" alt="telegram-notifications" width="100%">
 
 基于 Cloudflare Workers 的 Telegram 通知网关：图片、文本、Uptime Kuma webhook、收到的邮件。
 

@@ -1,6 +1,6 @@
 <div align="center">
 
-# telegram-notifications
+<img src="docs/images/banner.webp" alt="telegram-notifications" width="100%">
 
 A Telegram notification gateway on Cloudflare Workers: pictures, text, Uptime Kuma webhooks, incoming e-mail.
 

@@ -1,6 +1,6 @@
 <div align="center">
 
-# telegram-notifications
+<img src="docs/images/banner.webp" alt="telegram-notifications" width="100%">
 
 Шлюз уведомлений в Telegram на Cloudflare Workers: картинки, текст, вебхуки Uptime Kuma, входящая почта.
 
