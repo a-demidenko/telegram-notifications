@@ -15,7 +15,8 @@ A Telegram notification gateway on Cloudflare Workers: pictures, text, Uptime Ku
 ---
 
 > [!WARNING]
-> No authentication. Anyone who knows the Worker URL can post to `TELEGRAM_CHAT_ID`. Do not publish the URL.
+> Branches with the caller's bot (`token` in the request) are open — do not publish the Worker URL. Branches with the
+> Worker's bot require the `X-Notify-Secret` header.
 
 ## Features
 
@@ -23,8 +24,8 @@ A Telegram notification gateway on Cloudflare Workers: pictures, text, Uptime Ku
 |---|---|---|
 | `POST /photo`, `multipart/form-data` | caller's (`token` in the request) | picture to one or more chats |
 | `POST /`, JSON with `token` and `chat_ids` | caller's | text to one or more chats |
-| `POST /`, Uptime Kuma webhook JSON | Worker's | ✅ / ❌ / ⚠️ status |
-| `POST /`, JSON `{"type":"warning","text":"..."}` | Worker's | text with a level emoji |
+| `POST /`, Uptime Kuma webhook JSON + `X-Notify-Secret` | Worker's | ✅ / ❌ / ⚠️ status |
+| `POST /`, JSON `{"type":"warning","text":"..."}` + `X-Notify-Secret` | Worker's | text with a level emoji |
 | e-mail via Cloudflare Email Routing | Worker's | subject and body |
 
 The Worker calls Telegram; clients do not need direct access to `api.telegram.org`.
@@ -35,15 +36,16 @@ The Worker calls Telegram; clients do not need direct access to `api.telegram.or
 GATEWAY="https://telegram-notifications.<your-subdomain>.workers.dev"
 ```
 
-Every `POST` except `/photo` is read as JSON. The branch is chosen in this order: `token` + `chat_ids` →
-`monitor` or `heartbeat` (Uptime Kuma) → generic notification.
+`POST /` is read as JSON; other paths are 404. With `token` or `chat_ids` — the caller's bot (both are required).
+Otherwise — the Worker's bot: `monitor` or `heartbeat` is Uptime Kuma, anything else is a generic notification. Chats
+are sent to in parallel.
 
 ### `POST /photo`
 
 | Field | Required | Meaning |
 |---|---|---|
 | `token` | yes | bot token |
-| `chat_ids` | yes | comma-separated chat ids |
+| `chat_ids` | yes | comma-separated chat ids, up to 10 |
 | `photo` | yes | image file, up to 10 MB |
 | `caption` | no | caption, plain text |
 
@@ -51,27 +53,31 @@ Every `POST` except `/photo` is read as JSON. The branch is chosen in this order
 curl -sS "$GATEWAY/photo" -F token="$BOT_TOKEN" -F chat_ids="$CHAT_ID" -F caption="report" -F photo=@report.png
 ```
 
-Response: `{"ok":true,"results":[{"chatId":"...","status":200,"response":"..."}]}` — one entry per chat. The bytes are
+Response: `{"ok":true,"results":[{"chatId":"...","ok":true,"status":200}]}` — one entry per chat. The bytes are
 sent unchanged as `screenshot.gif`.
 
 ### `POST /` — text with your own bot
 
 ```bash
 curl -sS "$GATEWAY/" -H 'Content-Type: application/json' \
-  -d '{"token":"'"$BOT_TOKEN"'","chat_ids":"111,222","text":"*bold* text"}'
+  -d '{"token":"'"$BOT_TOKEN"'","chat_ids":"111,222","text":"*bold* text","parse_mode":"Markdown"}'
 ```
 
-`chat_ids` is a comma-separated string or an array. Text comes from `text`, then `msg`. Markup: Markdown (legacy).
+`chat_ids` is a comma-separated string or an array, up to 10 chats. Text comes from `text`, then `msg`, up to 4096
+characters. Plain text by default; markup on request: `"parse_mode": "Markdown"`, `"MarkdownV2"` or `"HTML"`. A raw
+TAB inside JSON strings (as Excel macros send it) is accepted.
 
 ### Uptime Kuma
 
-*Notification → Webhook*, *Post URL* — the Worker URL, body — **application/json**. Status `1`/`up` → ✅,
+*Notification → Webhook*, *Post URL* — the Worker URL, body — **application/json**, *Additional Headers* —
+`{"X-Notify-Secret": "<NOTIFY_SECRET>"}`. Status `1`/`up` → ✅,
 `0`/`down` → ❌, anything else → ⚠️. The message has the monitor name, text, URL, time, ping.
 
 ### `POST /` — generic notification
 
 ```bash
-curl -sS "$GATEWAY/" -H 'Content-Type: application/json' -d '{"type":"warning","text":"disk 90%"}'
+curl -sS "$GATEWAY/" -H 'Content-Type: application/json' -H "X-Notify-Secret: $NOTIFY_SECRET" \
+  -d '{"type":"warning","text":"disk 90%"}'
 ```
 
 `type` (default `info`): `critical` 🔴 · `error` ❌ · `warning` ⚠️ · `info` ℹ️ · `debug` 🔍.
@@ -86,15 +92,18 @@ logs): subject (RFC 2047), the `text/plain` part, basic base64 and quoted-printa
 
 | Case | HTTP | Body |
 |---|---:|---|
-| photo | 200 | `{"ok":true,"results":[...]}` |
-| text / generic | 200 | `OK` |
-| Uptime Kuma | 200 | `{"success":true}` |
+| every chat got it | 200 | `{"ok":true,"results":[{"chatId":"…","ok":true,"status":200}]}` |
+| Telegram refused at least one chat | 502 | same; a refusal has `error_code` or `error`: `timeout`, `network`, `not_configured` |
 | no boundary | 400 | `No boundary in Content-Type` |
 | missing photo field | 400 | `Missing token, chat_ids or photo` |
+| bad JSON, token not like `123:abc`, no `chat_ids`, a bad id or more than 10 chats | 400 | `{"ok":false,"error":"…"}` |
+| Worker bot branch without the secret | 403 | `{"ok":false,"error":"forbidden"}` |
+| other path | 404 | `{"ok":false,"error":"not_found"}` |
 | not `POST` | 405 | `Use POST / for messages or POST /photo for images` |
-| bad JSON, other error | 500 | `Error: ...` |
+| body over the limit (photo 10 MB, JSON 64 KB) | 413 | `{"ok":false,"error":"too_large"}` |
+| internal error | 500 | `{"ok":false,"error":"internal_error"}` |
 
-200 does not mean delivered: for photos check `results[].status`; for text, Telegram's answer is not checked.
+Responses never contain tokens, message text or Telegram answers.
 
 </details>
 
@@ -128,9 +137,13 @@ Screenshot: export a range or chart to an image and send it to `/photo`.
 
 ## Secrets
 
-`TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` — for the Uptime Kuma, generic and e-mail branches. `/photo` and text with
-your own bot do not need them. Set with `npx wrangler secret put <NAME>` or in the dashboard (type **Secret**). For
-`wrangler dev` — a `.dev.vars` file.
+| Secret | Purpose |
+|---|---|
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | the Worker's bot and chat: Uptime Kuma, generic notification, e-mail |
+| `NOTIFY_SECRET` | value of the `X-Notify-Secret` header; without it the Worker bot branches answer 403 over HTTP |
+
+`/photo` and text with your own bot need no secrets. Set with `npx wrangler secret put <NAME>` or in the dashboard
+(type **Secret**). For `wrangler dev` — a `.dev.vars` file.
 
 ## Deploy
 
@@ -145,7 +158,8 @@ your own bot do not need them. Set with `npx wrangler secret put <NAME>` or in t
 
    <img src="docs/images/dashboard-3-edit-code.webp" width="720" alt="Edit code and Deploy">
 
-3. *Settings → Variables and Secrets* → `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, type **Secret**.
+3. *Settings → Variables and Secrets* → `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `NOTIFY_SECRET`, type **Secret**
+   (needed only for the Worker bot branches).
 
    <img src="docs/images/dashboard-4-secrets.webp" width="560" alt="Variables and Secrets">
 
@@ -162,6 +176,7 @@ npm ci
 npx wrangler login
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put TELEGRAM_CHAT_ID
+npx wrangler secret put NOTIFY_SECRET
 npx wrangler deploy
 ```
 
@@ -177,9 +192,9 @@ Workers Builds (*Settings → Builds → Connect*) is an alternative to Actions;
 
 ## Limitations
 
-- No authentication — do not publish the Worker URL.
-- Bot tokens are visible to the Worker (TLS terminates at Cloudflare); the Worker does not store them.
-- Markdown (legacy): an unpaired `*` or `_` makes Telegram reject the message. Photo captions are plain text.
+- Branches with the caller's bot are open — do not publish the Worker URL.
+- Bot tokens are visible to the Worker (TLS terminates at Cloudflare); it neither stores nor returns them.
+- The photo goes to Telegram as `screenshot.gif`; the bytes are unchanged.
 - Workers Free: 100,000 requests per day per account.
 
 ## License

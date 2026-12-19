@@ -15,7 +15,8 @@
 ---
 
 > [!WARNING]
-> Авторизации нет. Кто знает адрес воркера, может писать в `TELEGRAM_CHAT_ID`. Адрес не публикуйте.
+> Ветки с ботом клиента (`token` в запросе) открыты — адрес воркера не публикуйте. Ветки с ботом воркера требуют
+> заголовок `X-Notify-Secret`.
 
 ## Возможности
 
@@ -23,8 +24,8 @@
 |---|---|---|
 | `POST /photo`, `multipart/form-data` | клиента (`token` в запросе) | картинка в один или несколько чатов |
 | `POST /`, JSON с `token` и `chat_ids` | клиента | текст в один или несколько чатов |
-| `POST /`, JSON вебхука Uptime Kuma | воркера | статус ✅ / ❌ / ⚠️ |
-| `POST /`, JSON `{"type":"warning","text":"..."}` | воркера | текст с эмодзи уровня |
+| `POST /`, JSON вебхука Uptime Kuma + `X-Notify-Secret` | воркера | статус ✅ / ❌ / ⚠️ |
+| `POST /`, JSON `{"type":"warning","text":"..."}` + `X-Notify-Secret` | воркера | текст с эмодзи уровня |
 | письмо через Cloudflare Email Routing | воркера | тема и текст письма |
 
 К Telegram обращается воркер; клиенту не нужен прямой доступ к `api.telegram.org`.
@@ -35,15 +36,15 @@
 GATEWAY="https://telegram-notifications.<your-subdomain>.workers.dev"
 ```
 
-Любой `POST`, кроме `/photo`, читается как JSON. Ветка выбирается по порядку: `token` + `chat_ids` →
-`monitor` или `heartbeat` (Uptime Kuma) → общее уведомление.
+`POST /` читается как JSON, другие пути — 404. Есть `token` или `chat_ids` — бот клиента (нужны оба). Иначе — бот
+воркера: `monitor` или `heartbeat` — Uptime Kuma, прочее — общее уведомление. Отправка по чатам — параллельно.
 
 ### `POST /photo`
 
 | Поле | Обязательно | Значение |
 |---|---|---|
 | `token` | да | токен бота |
-| `chat_ids` | да | id чатов через запятую |
+| `chat_ids` | да | id чатов через запятую, до 10 |
 | `photo` | да | файл картинки, до 10 МБ |
 | `caption` | нет | подпись, простой текст |
 
@@ -51,27 +52,31 @@ GATEWAY="https://telegram-notifications.<your-subdomain>.workers.dev"
 curl -sS "$GATEWAY/photo" -F token="$BOT_TOKEN" -F chat_ids="$CHAT_ID" -F caption="report" -F photo=@report.png
 ```
 
-Ответ: `{"ok":true,"results":[{"chatId":"...","status":200,"response":"..."}]}` — по записи на чат. Байты уходят без
+Ответ: `{"ok":true,"results":[{"chatId":"...","ok":true,"status":200}]}` — по записи на чат. Байты уходят без
 изменений под именем `screenshot.gif`.
 
 ### `POST /` — текст своим ботом
 
 ```bash
 curl -sS "$GATEWAY/" -H 'Content-Type: application/json' \
-  -d '{"token":"'"$BOT_TOKEN"'","chat_ids":"111,222","text":"*bold* text"}'
+  -d '{"token":"'"$BOT_TOKEN"'","chat_ids":"111,222","text":"*bold* text","parse_mode":"Markdown"}'
 ```
 
-`chat_ids` — строка через запятую или массив. Текст — из `text`, затем `msg`. Разметка — Markdown (legacy).
+`chat_ids` — строка через запятую или массив, до 10 чатов. Текст — из `text`, затем `msg`, до 4096 символов. По
+умолчанию — простой текст; разметка по запросу: `"parse_mode": "Markdown"`, `"MarkdownV2"` или `"HTML"`.
+Неэкранированная табуляция в JSON (так шлют макросы Excel) принимается.
 
 ### Uptime Kuma
 
-*Уведомление → Webhook*, *Post URL* — адрес воркера, тело — **application/json**. Статус `1`/`up` → ✅, `0`/`down` → ❌,
+*Уведомление → Webhook*, *Post URL* — адрес воркера, тело — **application/json**, *Additional Headers* —
+`{"X-Notify-Secret": "<NOTIFY_SECRET>"}`. Статус `1`/`up` → ✅, `0`/`down` → ❌,
 прочее → ⚠️. В сообщении — имя монитора, текст, URL, время, пинг.
 
 ### `POST /` — общее уведомление
 
 ```bash
-curl -sS "$GATEWAY/" -H 'Content-Type: application/json' -d '{"type":"warning","text":"disk 90%"}'
+curl -sS "$GATEWAY/" -H 'Content-Type: application/json' -H "X-Notify-Secret: $NOTIFY_SECRET" \
+  -d '{"type":"warning","text":"disk 90%"}'
 ```
 
 `type` (по умолчанию `info`): `critical` 🔴 · `error` ❌ · `warning` ⚠️ · `info` ℹ️ · `debug` 🔍.
@@ -86,15 +91,18 @@ Email Routing → правило с действием **Send to a Worker** → 
 
 | Случай | HTTP | Тело |
 |---|---:|---|
-| фото | 200 | `{"ok":true,"results":[...]}` |
-| текст / общее | 200 | `OK` |
-| Uptime Kuma | 200 | `{"success":true}` |
+| все чаты получили | 200 | `{"ok":true,"results":[{"chatId":"…","ok":true,"status":200}]}` |
+| Telegram отказал хотя бы одному чату | 502 | то же, у отказа — `error_code` или `error`: `timeout`, `network`, `not_configured` |
 | нет boundary | 400 | `No boundary in Content-Type` |
 | нет поля фото | 400 | `Missing token, chat_ids or photo` |
+| неверный JSON, токен не формата `123:abc`, нет `chat_ids`, неверный id или больше 10 чатов | 400 | `{"ok":false,"error":"…"}` |
+| ветка бота воркера без секрета | 403 | `{"ok":false,"error":"forbidden"}` |
+| другой путь | 404 | `{"ok":false,"error":"not_found"}` |
 | не `POST` | 405 | `Use POST / for messages or POST /photo for images` |
-| неверный JSON, другая ошибка | 500 | `Error: ...` |
+| тело больше лимита (фото 10 МБ, JSON 64 КБ) | 413 | `{"ok":false,"error":"too_large"}` |
+| внутренняя ошибка | 500 | `{"ok":false,"error":"internal_error"}` |
 
-200 не означает доставку: у фото смотреть `results[].status`; для текста ответ Telegram не проверяется.
+Ответ не содержит токенов, текста сообщений и ответов Telegram.
 
 </details>
 
@@ -128,9 +136,13 @@ End Sub
 
 ## Секреты
 
-`TELEGRAM_BOT_TOKEN` и `TELEGRAM_CHAT_ID` — для веток Uptime Kuma, общего уведомления и почты. `/photo` и текст своим
-ботом их не требуют. Задать: `npx wrangler secret put <ИМЯ>` или в панели (тип **Secret**). Для `wrangler dev` — файл
-`.dev.vars`.
+| Секрет | Зачем |
+|---|---|
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | бот и чат воркера: Uptime Kuma, общее уведомление, почта |
+| `NOTIFY_SECRET` | значение заголовка `X-Notify-Secret`; без него ветки бота воркера по HTTP отвечают 403 |
+
+`/photo` и текст своим ботом секретов не требуют. Задать: `npx wrangler secret put <ИМЯ>` или в панели (тип
+**Secret**). Для `wrangler dev` — файл `.dev.vars`.
 
 ## Выкладка
 
@@ -145,7 +157,8 @@ End Sub
 
    <img src="docs/images/dashboard-3-edit-code.webp" width="720" alt="Edit code и Deploy">
 
-3. *Settings → Variables and Secrets* → `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, тип **Secret**.
+3. *Settings → Variables and Secrets* → `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `NOTIFY_SECRET`, тип **Secret**
+   (нужны только для веток бота воркера).
 
    <img src="docs/images/dashboard-4-secrets.webp" width="560" alt="Variables and Secrets">
 
@@ -162,6 +175,7 @@ npm ci
 npx wrangler login
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put TELEGRAM_CHAT_ID
+npx wrangler secret put NOTIFY_SECRET
 npx wrangler deploy
 ```
 
@@ -177,9 +191,9 @@ Workers Builds (*Settings → Builds → Connect*) — альтернатива 
 
 ## Ограничения
 
-- Авторизации нет — адрес воркера не публикуйте.
-- Токены ботов видны воркеру (TLS завершается в Cloudflare); воркер их не сохраняет.
-- Markdown (legacy): непарные `*` или `_` — Telegram отклонит сообщение. Подписи к фото — простой текст.
+- Ветки с ботом клиента открыты — адрес воркера не публикуйте.
+- Токены ботов видны воркеру (TLS завершается в Cloudflare); воркер их не сохраняет и не возвращает.
+- Фото уходит в Telegram как `screenshot.gif`, байты не меняются.
 - Workers Free: 100 000 запросов в сутки на аккаунт.
 
 ## Лицензия
